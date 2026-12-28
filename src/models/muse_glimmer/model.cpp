@@ -415,6 +415,14 @@ bool has_gguf_text(const artifact::Reader& reader) {
     return is_muse_glimmer(reader) && stored_as_gguf(reader, "text/layers/0/mlp/down");
 }
 
+bool has_puli_text(const artifact::Reader& reader) {
+    if (!is_muse_glimmer(reader)) { return false; }
+    const auto& bindings = reader.directory().bindings;
+    const auto found     = bindings.find("text/layers/0/mlp/down");
+    return found != bindings.end() && !found->second.parts.empty() &&
+           reader.geometry(found->second.parts.front().object).format == QType::GGUF_TQ1_G;
+}
+
 bool has_stq(const artifact::Reader& reader, std::string_view component) {
     const auto& bindings = reader.directory().bindings;
     return is_muse_glimmer(reader) &&
@@ -470,6 +478,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                       "with --components text,dflash2 and --source dflash2=...)");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    const bool puli   = has_puli_text(reader);
+    if (puli && ranks > 1) {
+        throw std::invalid_argument(
+            "Loyal Puli TQ1_G runs on one device: the scaled Hadamard projection mixes all columns");
+    }
+    if (puli && options.host_embedding) {
+        throw std::invalid_argument(
+            "Loyal Puli requires device token embedding (--embedding-residency device)");
+    }
     artifact::Binder binder(reader);
     FrontendResources resources = bind_resources(binder, config, options.vision);
     Bindings b(binder);

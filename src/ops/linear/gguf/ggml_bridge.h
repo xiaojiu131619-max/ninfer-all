@@ -50,6 +50,7 @@ enum class GgmlType : int {
     TQP5    = 147,
     TQP6    = 148,
     TQP7    = 149,
+    TQ1_G   = 150, // Loyal Puli's ternary blocks (256 values / 58 bytes)
 };
 
 struct BlockShape {
@@ -102,6 +103,11 @@ void quantize_vector_activation(const __nv_bfloat16* x, int k, int columns,
 void quantize_vector_activation_f32(const float* x, int k, int columns, const std::int32_t* source,
                                     const float* scale, void* out, cudaStream_t stream,
                                     bool transposed = false);
+// The vector activation of Loyal Puli's rotated rows: x BF16 [columns][k] is rotated in each
+// 512-value block as rotate_bf16_scale_before does (H_norm(in_scale * x), rounded to BF16), then
+// quantized to the planar form in one kernel (k a whole number of 512).
+void quantize_vector_activation_rotated(const __nv_bfloat16* x, const float* in_scale, int k,
+                                        int columns, void* out, cudaStream_t stream);
 
 struct VectorOutput {
     __nv_bfloat16* bf16 = nullptr; // exactly one of bf16 / f32
@@ -114,6 +120,9 @@ struct VectorOutput {
     // Multiplies every sum before the epilogue (Weight::multiplier): NVFP4 products, or any plane
     // of store_plane.
     float scale = 1.0f;
+    // Optional FP32 [rows] multiplier of output row r by row_scale[r] (Loyal Puli's output scale),
+    // applied to the stored value; Store epilogue only.
+    const float* row_scale = nullptr;
 };
 
 // out[r, c] <- epilogue(sum_k W[r, k] x[k, c]) for rows [0, rows) and columns [0, columns),
@@ -164,6 +173,12 @@ void set_matrix_shared_scales(bool on);
 [[nodiscard]] std::size_t matrix_activation_bytes(int k, int columns);
 void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, int columns,
                                 const std::int32_t* input_columns, void* out, cudaStream_t stream);
+// The matrix activation of Loyal Puli's rotated rows: x BF16 [columns][k] rotated in each 512-value
+// block as rotate_bf16_scale_before does (H_norm(in_scale * x), rounded to BF16), then quantized
+// to the type's layout in one kernel (k a whole number of 512, no input gather).
+void quantize_matrix_activation_rotated(GgmlType type, const __nv_bfloat16* x,
+                                        const float* in_scale, int k, int columns, void* out,
+                                        cudaStream_t stream);
 
 // Bytes of the stream-k fixup plane the matrix kernel may need for this product on the current
 // device (zero when the tiles divide evenly across the machine).
@@ -180,6 +195,14 @@ void matrix_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
                     const void* activation, int columns, float* out,
                     std::int64_t out_column_stride, void* fixup, cudaStream_t stream,
                     bool tail = false, const float* column_scales = nullptr);
+// out[col * stride + row] *= row_scale[row] in FP32 (Loyal Puli's output scale, rows <= stride).
+void scale_out_rows(float* y, const float* row_scale, int rows, int columns, std::int64_t stride,
+                    cudaStream_t stream);
+// Rows of x rotated as H_norm(in_scale * x) in 512-value blocks, BF16 [columns][k] -> BF16
+// [columns][k] (k a multiple of 512). The fallback for routes whose activation quantizer is not
+// the fused rotated one.
+void rotate_bf16_rows(const __nv_bfloat16* x, const float* in_scale, __nv_bfloat16* out, int k,
+                      int columns, cudaStream_t stream);
 // `n` device floats of `value`.
 void fill_scales(float value, int n, float* out, cudaStream_t stream);
 // The 256-value step a padded matrix product covers for rows of `k` values.

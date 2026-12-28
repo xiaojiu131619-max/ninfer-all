@@ -3,8 +3,10 @@
 
 #include "ggml_bridge.h"
 #include "ggml_bridge_mmq_launch.cuh"
+#include "ggml_bridge_tq1_g.cuh"
 #include "ggml_bridge_vec_launch.cuh"
 #include "matrix_activation.cuh"
+#include "puli_rotate.cuh"
 #include "q8_1_value.cuh"
 
 #include "../../common/device_tier.h"
@@ -112,6 +114,64 @@ __launch_bounds__(kQuantizeThreads) __global__
     }
 }
 
+// Loyal Puli's rotated vector activation: one warp per 512-value block of a column runs
+// puli_rotate_512_warp into shared memory and then quantizes the block's 16 groups of 32 values
+// with the q8_1 numbers of quantize_vector_kernel. A 256-thread block takes 8 of a column's
+// 512-value blocks (one per warp); grid.y over columns.
+__launch_bounds__(256) __global__
+    void quantize_vector_rotated_kernel(const __nv_bfloat16* __restrict__ x,
+                                        const float* __restrict__ in_scale,
+                                        std::int8_t* __restrict__ qs, half2* __restrict__ ds,
+                                        int k, int columns) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ __align__(16) float block[8][512];
+    const int b = int(blockIdx.x) * 8 + warp;
+    if (b >= k / 512) { return; }
+    const int base = b * 512;
+    for (int column = blockIdx.y; column < columns; column += gridDim.y) {
+        puli_rotate_512_warp(x + std::int64_t(column) * k + base, in_scale + base, lane,
+                             block[warp]);
+        __syncwarp();
+        // The block's 16 q8_1 groups of 32 values: lane l takes value l of each group, as
+        // quantize_vector_kernel does with one warp per 32 values.
+        for (int g = 0; g < 16; ++g) {
+            quantize_q8_1_value(block[warp][g * 32 + lane], base + g * 32 + lane, column, qs, ds,
+                                k, false);
+        }
+    }
+}
+
+// The same rotation into a BF16 row tensor (the fallback for widths or routes the fused
+// quantizers do not take): one warp per 512-value block, written out rounded to BF16.
+__launch_bounds__(256) __global__
+    void rotate_bf16_rows_kernel(const __nv_bfloat16* __restrict__ x,
+                                 const float* __restrict__ in_scale,
+                                 __nv_bfloat16* __restrict__ out, int k, int columns) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ __align__(16) float block[8][512];
+    const int b = int(blockIdx.x) * 8 + warp;
+    if (b >= k / 512) { return; }
+    const int base = b * 512;
+    for (int column = blockIdx.y; column < columns; column += gridDim.y) {
+        puli_rotate_512_warp(x + std::int64_t(column) * k + base, in_scale + base, lane,
+                             block[warp]);
+        __syncwarp();
+        __nv_bfloat16* dst = out + std::int64_t(column) * k + base;
+        for (int e = lane; e < 512; e += 32) { dst[e] = __float2bfloat16(block[warp][e]); }
+    }
+}
+
+// out[col * stride + row] = v * row_scale[row] for FP32 planes; `rows` rows, `columns` columns.
+__launch_bounds__(256) __global__
+    void scale_out_rows_kernel(float* __restrict__ y, const float* __restrict__ row_scale,
+                               int rows, std::int64_t stride) {
+    const int row    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int column = blockIdx.y;
+    if (row >= rows) { return; }
+    float& v = y[std::int64_t(column) * stride + row];
+    v        = __fmul_rn(v, row_scale[row]);
+}
+
 using VectorLaunch = void (*)(const VecJobs&, int, bool, cudaStream_t);
 using MoeLaunch    = void (*)(const MoeVecArgs&, int, int, bool, cudaStream_t);
 
@@ -171,7 +231,8 @@ MoeLaunch moe_launcher(GgmlType type) {
     case GgmlType::TQP7: return moe_launch<GGML_TYPE_TQP7>;
     case GgmlType::T3_2:
         return moe_launch<GGML_TYPE_T3_2>;
-    case GgmlType::PTQ1_0: break; // dense products only
+    case GgmlType::PTQ1_0:
+    case GgmlType::TQ1_G: break; // dense products only
     }
     throw std::invalid_argument("gguf moe product: unsupported block type");
 }
@@ -213,7 +274,8 @@ Fn decode_launcher(GgmlType type) {
     case GgmlType::TQP7: return Pick<GGML_TYPE_TQP7>::launch;
     case GgmlType::T3_2:
         return Pick<GGML_TYPE_T3_2>::launch;
-    case GgmlType::PTQ1_0: break; // dense products only
+    case GgmlType::PTQ1_0:
+    case GgmlType::TQ1_G: break; // dense products only
     }
     throw std::invalid_argument("gguf moe decode: unsupported block type");
 }
@@ -456,6 +518,7 @@ VectorLaunch vector_launch(GgmlType type) {
     case GgmlType::MXFP4: return vec_launch<GGML_TYPE_MXFP4>;
     case GgmlType::NVFP4: return vec_launch<GGML_TYPE_NVFP4>;
     case GgmlType::PTQ1_0: return vec_launch<GGML_TYPE_PTQ1_0>;
+    case GgmlType::TQ1_G: return vec_launch<GGML_TYPE_TQ1_G>;
     case GgmlType::TQ2_T:
     case GgmlType::TQK6:
     case GgmlType::TQK7:
@@ -525,6 +588,34 @@ __global__ void quantize_matrix_kernel(const __nv_bfloat16* __restrict__ x,
         xi                = make_float4(lo.x, lo.y, hi.x, hi.y);
     }
     quantize_matrix_values<ds_layout>(xi, i0, column, y, columns, shared);
+}
+
+// Loyal Puli's rotated matrix activation: each warp rotates one 512-value block through shared
+// memory (puli_rotate_512_warp, the standalone rotate kernel's order and BF16 round) and then
+// quantizes its four 128-value blocks to the type's layout, each warp lane holding four values as
+// quantize_matrix_kernel does.
+template <mmq_q8_1_ds_layout ds_layout>
+__launch_bounds__(256) __global__
+    void quantize_matrix_rotated_kernel(const __nv_bfloat16* __restrict__ x,
+                                        const float* __restrict__ in_scale,
+                                        block_q8_1_mmq* __restrict__ y, int k, int columns,
+                                        bool shared) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ __align__(16) float block[8][512];
+    const int b = int(blockIdx.x) * 8 + warp;
+    if (b >= k / 512) { return; }
+    const int base = b * 512;
+    for (int column = blockIdx.y; column < columns; column += gridDim.y) {
+        puli_rotate_512_warp(x + std::int64_t(column) * k + base, in_scale + base, lane,
+                             block[warp]);
+        __syncwarp();
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int i0    = base + g * 128 + lane * 4;
+            const float4 xi = *reinterpret_cast<const float4*>(&block[warp][g * 128 + lane * 4]);
+            quantize_matrix_values<ds_layout>(xi, i0, column, y, columns, shared);
+        }
+    }
 }
 
 // FP32 columns of a MoE product in routing order: output column c reads x column
@@ -599,7 +690,7 @@ inline constexpr bool kSmallBlocks =
     type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0 ||
     type == GGML_TYPE_Q2_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4 ||
     type == GGML_TYPE_NVFP4 || type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_Q1_0 ||
-    type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1;
+    type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_TQ1_G;
 
 template <ggml_type type, int threads, typename dst_t>
 __global__ void dequantize_rows_kernel(const char* __restrict__ weight, std::int64_t row_bytes,
@@ -692,6 +783,12 @@ __global__ void dequantize_rows_kernel(const char* __restrict__ weight, std::int
             constexpr int kPow3[5] = {1, 3, 9, 27, 81};
             const int digit        = (((byte * kPow3[t]) & 0xFF) * 3) >> 8;
             y[i] = ggml_cuda_cast<dst_t>(__half2float(b.d) * float(digit - 1));
+        }
+    } else if constexpr (type == GGML_TYPE_TQ1_G) {
+        // 256 values per block, only 2-byte aligned (58-byte stride): byte reads via tq1g::value.
+        const auto* block = static_cast<const std::uint8_t*>(x) + std::int64_t(blockIdx.x) * 58;
+        for (int i = threadIdx.x; i < count; i += threads) {
+            y[i] = ggml_cuda_cast<dst_t>(tq1g::value(block, i));
         }
     } else if constexpr (type == GGML_TYPE_Q2_K) {
         dequantize_q2_K(x, blockIdx.x, y, threadIdx.x);
@@ -813,6 +910,9 @@ void dispatch_dequantize(GgmlType type, const void* weight, std::int64_t row_byt
     case GgmlType::PTQ1_0:
         return launch_dequantize<GGML_TYPE_PTQ1_0, 64>(weight, row_bytes, k, row_ids, rows, out,
                                                        out_row_stride, stream);
+    case GgmlType::TQ1_G:
+        return launch_dequantize<GGML_TYPE_TQ1_G, 64>(weight, row_bytes, k, row_ids, rows, out,
+                                                      out_row_stride, stream);
     case GgmlType::TQ2_T:
     case GgmlType::TQK6:
     case GgmlType::TQK7:
@@ -854,6 +954,7 @@ BlockShape block_shape(GgmlType type) {
     case GgmlType::MXFP4: return {32, 17};
     case GgmlType::NVFP4: return {64, 36};
     case GgmlType::PTQ1_0: return {128, 28};
+    case GgmlType::TQ1_G: return {256, 58};
     case GgmlType::Q1_0: return {128, 18};
     case GgmlType::Q4_1: return {32, 20};
     case GgmlType::Q5_1: return {32, 24};
@@ -926,6 +1027,21 @@ void quantize_vector_activation_f32(const float* x, int k, int columns, const st
     detail::check(cudaGetLastError(), "vector activation launch");
 }
 
+void quantize_vector_activation_rotated(const __nv_bfloat16* x, const float* in_scale, int k,
+                                        int columns, void* out, cudaStream_t stream) {
+    if (k <= 0 || k % 512 != 0 || columns <= 0 || x == nullptr || in_scale == nullptr ||
+        out == nullptr) {
+        throw std::invalid_argument("gguf rotated vector activation: K must be whole 512-value "
+                                    "blocks");
+    }
+    auto* base = static_cast<std::uint8_t*>(out);
+    const dim3 blocks((k / 512 + 7) / 8, std::min(columns, detail::kQuantizeRows), 1);
+    detail::quantize_vector_rotated_kernel<<<blocks, 256, 0, stream>>>(
+        x, in_scale, reinterpret_cast<std::int8_t*>(base),
+        reinterpret_cast<half2*>(base + detail::vec_scales_offset(k, columns)), k, columns);
+    detail::check(cudaGetLastError(), "rotated vector activation launch");
+}
+
 namespace {
 
 void require_multiplied(GgmlType type, bool scaled) {
@@ -937,12 +1053,13 @@ void require_multiplied(GgmlType type, bool scaled) {
 detail::VecStore vector_store(GgmlType type, const VectorOutput& out) {
     require_multiplied(type, out.scale != 1.0f);
     if ((out.bf16 == nullptr) == (out.f32 == nullptr) ||
-        (out.epilogue == Epilogue::GateProduct && out.gate == nullptr)) {
+        (out.epilogue == Epilogue::GateProduct && out.gate == nullptr) ||
+        (out.row_scale != nullptr && out.epilogue != Epilogue::Store)) {
         throw std::invalid_argument("gguf vector product: invalid output");
     }
     return detail::VecStore{out.bf16,     out.f32,  out.column_stride,
                             out.epilogue, out.gate, out.gate_column_stride,
-                            static_cast<int>(out.activation), out.scale};
+                            static_cast<int>(out.activation), out.scale, out.row_scale};
 }
 
 } // namespace
@@ -1448,6 +1565,56 @@ void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, in
                     input_columns, nullptr, 1, out, stream);
 }
 
+void quantize_matrix_activation_rotated(GgmlType type, const __nv_bfloat16* x,
+                                        const float* in_scale, int k, int columns, void* out,
+                                        cudaStream_t stream) {
+    if (k <= 0 || k % 512 != 0 || columns <= 0 || x == nullptr || in_scale == nullptr ||
+        out == nullptr) {
+        throw std::invalid_argument("gguf rotated matrix activation: K must be whole 512-value "
+                                    "blocks");
+    }
+    const int layout         = matrix_activation_layout(type);
+    const bool shared_scales = matrix_shares_scales(type, columns);
+    const dim3 blocks((k / 512 + 7) / 8, std::min(columns, detail::kQuantizeRows), 1);
+    auto* y = static_cast<block_q8_1_mmq*>(out);
+    switch (static_cast<mmq_q8_1_ds_layout>(layout)) {
+    case MMQ_Q8_1_DS_LAYOUT_D4:
+        detail::quantize_matrix_rotated_kernel<MMQ_Q8_1_DS_LAYOUT_D4>
+            <<<blocks, 256, 0, stream>>>(x, in_scale, y, k, columns, shared_scales);
+        break;
+    case MMQ_Q8_1_DS_LAYOUT_DS4:
+        detail::quantize_matrix_rotated_kernel<MMQ_Q8_1_DS_LAYOUT_DS4>
+            <<<blocks, 256, 0, stream>>>(x, in_scale, y, k, columns, shared_scales);
+        break;
+    case MMQ_Q8_1_DS_LAYOUT_D2S6:
+        detail::quantize_matrix_rotated_kernel<MMQ_Q8_1_DS_LAYOUT_D2S6>
+            <<<blocks, 256, 0, stream>>>(x, in_scale, y, k, columns, shared_scales);
+        break;
+    }
+    detail::check(cudaGetLastError(), "rotated matrix activation launch");
+}
+
+void scale_out_rows(float* y, const float* row_scale, int rows, int columns, std::int64_t stride,
+                    cudaStream_t stream) {
+    if (y == nullptr || row_scale == nullptr || rows <= 0 || columns <= 0 || stride < rows) {
+        throw std::invalid_argument("gguf scale out rows: invalid geometry");
+    }
+    const dim3 blocks((rows + 255) / 256, columns, 1);
+    detail::scale_out_rows_kernel<<<blocks, 256, 0, stream>>>(y, row_scale, rows, stride);
+    detail::check(cudaGetLastError(), "scale out rows launch");
+}
+
+void rotate_bf16_rows(const __nv_bfloat16* x, const float* in_scale, __nv_bfloat16* out, int k,
+                      int columns, cudaStream_t stream) {
+    if (k <= 0 || k % 512 != 0 || columns <= 0 || x == nullptr || in_scale == nullptr ||
+        out == nullptr) {
+        throw std::invalid_argument("gguf rotate rows: K must be whole 512-value blocks");
+    }
+    const dim3 blocks((k / 512 + 7) / 8, std::min(columns, detail::kQuantizeRows), 1);
+    detail::rotate_bf16_rows_kernel<<<blocks, 256, 0, stream>>>(x, in_scale, out, k, columns);
+    detail::check(cudaGetLastError(), "rotate rows launch");
+}
+
 namespace {
 
 // The matrix kernel's K step: an activation covers whole steps.
@@ -1746,6 +1913,7 @@ std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns, int k) {
     case GgmlType::IQ4_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_XS>(rows, columns, k);
     case GgmlType::NVFP4: return detail::matrix_fixup_bytes_impl<GGML_TYPE_NVFP4>(rows, columns, k);
     case GgmlType::PTQ1_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_PTQ1_0>(rows, columns, k);
+    case GgmlType::TQ1_G: return detail::matrix_fixup_bytes_impl<GGML_TYPE_TQ1_G>(rows, columns, k);
     case GgmlType::IQ1_M:
     case GgmlType::TQ2_T:
     case GgmlType::TQK6:
@@ -1793,6 +1961,7 @@ void matrix_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
         NINFER_GGUF_MATRIX_CASE(IQ4_XS);
         NINFER_GGUF_MATRIX_CASE(NVFP4);
         NINFER_GGUF_MATRIX_CASE(PTQ1_0);
+        NINFER_GGUF_MATRIX_CASE(TQ1_G);
     case GgmlType::IQ1_M:
     case GgmlType::MXFP4:
         break;
@@ -1842,6 +2011,7 @@ void matrix_product_bf16(GgmlType type, const void* weight, std::int64_t row_byt
         NINFER_GGUF_MATRIX_CASE(IQ4_XS);
         NINFER_GGUF_MATRIX_CASE(NVFP4);
         NINFER_GGUF_MATRIX_CASE(PTQ1_0);
+        NINFER_GGUF_MATRIX_CASE(TQ1_G);
     case GgmlType::IQ1_M:
     case GgmlType::MXFP4:
         break;
@@ -1851,7 +2021,7 @@ void matrix_product_bf16(GgmlType type, const void* weight, std::int64_t row_byt
 }
 
 bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
-    if (type == GgmlType::PTQ1_0) { return false; } // dense products only
+    if (type == GgmlType::PTQ1_0 || type == GgmlType::TQ1_G) { return false; } // dense products only
     if (!moe_matrix_sm70() && moe_matrix_fp4(type, a4)) {
         return detail::moe_matrix_fits_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(rows, k, tail);
     }
@@ -1894,6 +2064,7 @@ bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
         NINFER_GGUF_MOE_FITS_CASE(NVFP4);
     case GgmlType::MXFP4:
     case GgmlType::PTQ1_0:
+    case GgmlType::TQ1_G:
         return false;
     }
 #undef NINFER_GGUF_MOE_FITS_CASE
@@ -2160,6 +2331,7 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
             NINFER_GGUF_MOE_SM70_CASE(T3_2);
         case GgmlType::IQ1_M:
         case GgmlType::PTQ1_0:
+        case GgmlType::TQ1_G:
             break;
         }
 #undef NINFER_GGUF_MOE_SM70_CASE
@@ -2211,6 +2383,7 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
         NINFER_GGUF_MOE_MATRIX_CASE(NVFP4);
     case GgmlType::MXFP4:
     case GgmlType::PTQ1_0:
+    case GgmlType::TQ1_G:
         break;
     }
 #undef NINFER_GGUF_MOE_MATRIX_CASE
@@ -2226,7 +2399,7 @@ void store_plane(const float* in, std::int64_t in_column_stride, int rows, int c
     }
     const detail::VecStore store{out.bf16,     out.f32,  out.column_stride,
                                  out.epilogue, out.gate, out.gate_column_stride,
-                                 static_cast<int>(out.activation), out.scale};
+                                 static_cast<int>(out.activation), out.scale, out.row_scale};
     detail::store_plane_kernel<<<dim3((rows + 255) / 256, columns, 1), 256, 0, stream>>>(
         in, in_column_stride, rows, store);
     detail::check(cudaGetLastError(), "store plane launch");

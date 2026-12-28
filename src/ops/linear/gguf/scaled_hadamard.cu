@@ -308,4 +308,49 @@ void scaled_embed(const Weight& table, ScaledHadamard scales, const std::int32_t
     CUDA_CHECK(cudaGetLastError());
 }
 
+bool scaled_gguf_supported(const Weight& w, ScaledHadamard scales) {
+    if (scales.block != 512 || !scales.input || w.qdata == nullptr ||
+        w.layout != QuantLayout::GgufBlocks || w.input_columns != nullptr ||
+        w.output_rows != nullptr || w.n <= 0 || w.k <= 0 || w.k % 512 != 0 || w.n % 128 != 0) {
+        return false;
+    }
+    const bool ternary = w.qtype == QType::GGUF_TQ1_G;
+    if (ternary != (scales.output != nullptr)) { return false; }
+    switch (w.qtype) {
+    case QType::GGUF_TQ1_G:
+    case QType::GGUF_Q8_0:
+    case QType::GGUF_Q4_0:
+    case QType::GGUF_Q4_1: return true;
+    default: return false;
+    }
+}
+
+std::size_t scaled_gguf_project_bytes(const Weight& w, int columns) {
+    WorkspaceLayoutBuilder layout;
+    const auto type = gguf_type(w.qtype);
+    if (columns <= gguf::vector_columns(type)) {
+        (void)layout.alloc_bytes(gguf::vector_activation_bytes(w.k, columns));
+    } else {
+        (void)layout.alloc_bytes(gguf::matrix_activation_bytes(gguf::matrix_padded_k(w.k), columns));
+        (void)layout.alloc_bytes(gguf::matrix_fixup_capacity_bytes());
+    }
+    return layout.peak_bytes(1);
+}
+
+void scaled_gguf_project(const Weight& w, ScaledHadamard scales, const __nv_bfloat16* x,
+                         int columns, float* out, int stride, WorkspaceArena& workspace,
+                         cudaStream_t stream) {
+    if (!x || !out || columns <= 0 || stride < w.n || !scaled_gguf_supported(w, scales)) {
+        throw std::invalid_argument("scaled Hadamard: unsupported GGUF projection");
+    }
+    const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.k, columns});
+    GgufProduct product;
+    product.weight    = &w;
+    product.f32       = out;
+    product.f32_rows  = stride;
+    product.in_scale  = scales.input;
+    product.out_scale = scales.output;
+    gguf_project(in, std::span<const GgufProduct>(&product, 1), workspace, stream);
+}
+
 } // namespace ninfer::ops::detail

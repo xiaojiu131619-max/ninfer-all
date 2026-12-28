@@ -44,6 +44,9 @@ struct VecStore {
     int activation; // GateActivation of the gate product and of a fused [gate; up] product
     // Multiplies every sum: the products of kMultiplied types and store_plane_kernel read it.
     float scale = 1.0f;
+    // Optional FP32 [rows] multiplier of output row r (Loyal Puli's output scale): Store epilogue
+    // only and never with `fused` (a fused [gate; up] product takes no row scale).
+    const float* row_scale = nullptr;
 };
 
 // Whether the kernels of `type` apply a matrix's or an expert's own multipliers (VecStore::scale,
@@ -160,6 +163,9 @@ __device__ __forceinline__ void vec_store(const VecStore& out, int row, int colu
     const std::int64_t at = column * out.column_stride + row;
     if (out.epilogue == Epilogue::GateProduct) {
         value *= vec_gate(out.gate[column * out.gate_column_stride + row], out.activation);
+    }
+    if (out.row_scale != nullptr && out.epilogue == Epilogue::Store) {
+        value *= out.row_scale[row];
     }
     if (out.f32 != nullptr) {
         out.f32[at] = out.epilogue == Epilogue::Accumulate ? out.f32[at] + value : value;

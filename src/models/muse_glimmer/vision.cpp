@@ -26,8 +26,11 @@ constexpr int kHeads       = 16;
 constexpr int kHeadDim     = 96;
 constexpr float kAttnScale = 0.10206207261596575410f;
 // Rows per product call of a block's projections and MLP: the FP32 products of a chunk stay small
-// while each call still fills the device.
-constexpr int kChunkRows = 4096;
+// while each call still fills the device. 512 rows caps the encode workspace near 110 MiB (4096
+// rows took ~270 MiB more, which decided whether a 128K-context run fits in 12 GB beside the
+// DFlash2 drafter and CUDA graphs); a chunk changes only how many row-independent product calls
+// run.
+constexpr int kChunkRows = 512;
 
 std::size_t round_up(std::size_t value) { return (value + kAlign - 1) / kAlign * kAlign; }
 

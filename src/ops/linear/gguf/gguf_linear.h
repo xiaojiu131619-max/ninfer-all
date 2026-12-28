@@ -64,6 +64,12 @@ struct GgufProduct {
     // capture (gguf_vector_project), which the caller joins before it reads `out`; otherwise it
     // runs in line.
     GraphBranch* branch = nullptr;
+    // Loyal Puli's projection transform: when `in_scale` is given the activation is rotated as
+    // H_norm(in_scale * x) per 512-value block inside the activation quantizer (k a multiple of
+    // 512, no input gather); when `out_scale` is given row r of the output is multiplied by
+    // out_scale[r] as it is stored (Store epilogue, direct FP32 or BF16 output).
+    const float* in_scale  = nullptr;
+    const float* out_scale = nullptr;
 };
 
 // What a workspace query needs of a product: its format and [rows, k]. A gather of the input

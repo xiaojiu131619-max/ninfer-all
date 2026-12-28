@@ -118,6 +118,7 @@ gguf::VectorOutput output(const GgufProduct& p, std::int32_t first) {
     gguf::VectorOutput out;
     out.epilogue = bridge_epilogue(p.epilogue);
     out.scale    = p.weight->multiplier;
+    if (p.epilogue == GgufEpilogue::Store) { out.row_scale = p.out_scale; }
     if (p.f32 != nullptr) {
         out.f32           = p.f32 + std::int64_t(first) * p.f32_rows + p.row;
         out.column_stride = p.f32_rows;
@@ -157,6 +158,16 @@ void require_matrix(const Weight& w, const char* label) {
 void require_product(const Tensor& x, const GgufProduct& p) {
     require_matrix(*p.weight, "gguf product");
     if (p.weight->k != x.ne[0]) { throw std::invalid_argument("gguf product: K differs from x"); }
+    if (p.in_scale != nullptr &&
+        (p.weight->k % 512 != 0 || p.weight->input_columns != nullptr ||
+         p.epilogue != GgufEpilogue::Store)) {
+        throw std::invalid_argument("gguf product: the Puli rotation needs whole 512-value steps, "
+                                    "no input gather and the Store epilogue");
+    }
+    if (p.out_scale != nullptr && (p.epilogue != GgufEpilogue::Store || p.f32 == nullptr)) {
+        throw std::invalid_argument(
+            "gguf product: the output scale needs the Store epilogue and an FP32 destination");
+    }
     if (p.f32 != nullptr) {
         if (p.row < 0 || p.row + p.weight->n > p.f32_rows) {
             throw std::invalid_argument("gguf product: rows exceed the FP32 plane");
@@ -389,6 +400,7 @@ gguf::GgmlType gguf_type(QType format) {
     case QType::GGUF_TQP7: return gguf::GgmlType::TQP7;
     case QType::GGUF_T3_2:
         return gguf::GgmlType::T3_2;
+    case QType::GGUF_TQ1_G: return gguf::GgmlType::TQ1_G;
     default: break;
     }
     throw std::invalid_argument("gguf: not a GGUF block format");
@@ -695,7 +707,10 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     const bool wide = wide_vector(t, vector_columns(products), types) ||
                       (indexed && t > vector_columns(products));
 
-    if (!wide && !indexed && current_device_volta() && detail::sm70::takes(t)) {
+    if (!wide && !indexed && current_device_volta() && detail::sm70::takes(t) &&
+        std::none_of(products.begin(), products.end(), [](const GgufProduct& p) {
+            return p.in_scale != nullptr || p.out_scale != nullptr;
+        })) {
         sm70_project(x, products, workspace, stream);
         return;
     }
@@ -704,11 +719,13 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         struct Activation {
             const std::int32_t* columns;
             bool transposed;
+            const float* in_scale; // the Puli rotation's input scale, null when not rotated
             const void* data;
         };
         std::vector<Activation> activations;
         if (quantized_x != nullptr) {
-            activations.push_back({nullptr, transposed(*products.front().weight, t), quantized_x});
+            activations.push_back({nullptr, transposed(*products.front().weight, t), nullptr,
+                                   quantized_x});
         }
         std::vector<GgufVectorProduct> queued;
         queued.reserve(products.size());
@@ -718,12 +735,18 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
             auto found       = std::find_if(activations.begin(), activations.end(),
                                             [&](const Activation& a) {
                                                 return a.columns == w.input_columns &&
-                                                       a.transposed == lanes;
+                                                       a.transposed == lanes &&
+                                                       a.in_scale == p.in_scale;
                                             });
             if (found == activations.end()) {
                 void* data = workspace.alloc_bytes(gguf::vector_activation_bytes(k, t)).data;
-                gguf::quantize_vector_activation(xb, k, t, w.input_columns, data, stream, lanes);
-                activations.push_back({w.input_columns, lanes, data});
+                if (p.in_scale != nullptr) {
+                    gguf::quantize_vector_activation_rotated(xb, p.in_scale, k, t, data, stream);
+                } else {
+                    gguf::quantize_vector_activation(xb, k, t, w.input_columns, data, stream,
+                                                     lanes);
+                }
+                activations.push_back({w.input_columns, lanes, p.in_scale, data});
                 found = activations.end() - 1;
             }
             // Only the caller's activation outlives this call, as a branch needs it to.
@@ -737,10 +760,50 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         return;
     }
 
+    // The Puli rotation where the activation quantizer is not the fused rotated one (dequantized
+    // weights): rotate the rows into a scratch tensor, then run the plain product with the
+    // rotation cleared.
+    if (std::any_of(products.begin(), products.end(), [](const GgufProduct& p) {
+            return p.in_scale != nullptr && !matrix_kernel(*p.weight);
+        })) {
+        auto* rotated = static_cast<__nv_bfloat16*>(
+            workspace.alloc_bytes(std::size_t(k) * t * sizeof(__nv_bfloat16)).data);
+        std::vector<GgufProduct> plain;
+        std::vector<const float*> scales;
+        for (const auto& p : products) {
+            if (p.in_scale == nullptr) {
+                plain.push_back(p);
+                continue;
+            }
+            if (std::find(scales.begin(), scales.end(), p.in_scale) == scales.end()) {
+                scales.push_back(p.in_scale);
+            }
+        }
+        if (!plain.empty()) {
+            auto scope = workspace.scope();
+            gguf_project(x, plain, workspace, stream, nullptr);
+        }
+        for (const float* scale : scales) {
+            gguf::rotate_bf16_rows(xb, scale, rotated, k, t, stream);
+            std::vector<GgufProduct> group;
+            for (const auto& p : products) {
+                if (p.in_scale == scale) {
+                    group.push_back(p);
+                    group.back().in_scale = nullptr;
+                }
+            }
+            const Tensor in(rotated, DType::BF16, {k, t});
+            auto scope = workspace.scope();
+            gguf_project(in, group, workspace, stream, nullptr);
+        }
+        return;
+    }
+
     struct Activation {
         int layout;
         bool shared_scales;
         const std::int32_t* columns;
+        const float* in_scale;
         void* data;
     };
     std::vector<Activation> activations;
@@ -750,8 +813,13 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         plane_rows = std::max(plane_rows, p.weight->n);
         dequantized |= !matrix_kernel(*p.weight);
     }
-    auto* plane = static_cast<float*>(
-        workspace.alloc_bytes(std::size_t(plane_rows) * t * sizeof(float)).data);
+    const bool any_plane = std::any_of(products.begin(), products.end(), [](const GgufProduct& p) {
+        return p.f32 == nullptr || p.epilogue != GgufEpilogue::Store;
+    });
+    auto* plane = any_plane
+                      ? static_cast<float*>(
+                            workspace.alloc_bytes(std::size_t(plane_rows) * t * sizeof(float)).data)
+                      : nullptr;
     void* fixup = workspace.alloc_bytes(gguf::matrix_fixup_capacity_bytes()).data;
     void* vector_activation = nullptr;
     void* scratch           = nullptr;
@@ -772,7 +840,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
             const bool shared_scales = gguf::matrix_shares_scales(type, t);
             auto found = std::find_if(activations.begin(), activations.end(), [&](const Activation& a) {
                 return a.layout == layout && a.shared_scales == shared_scales &&
-                       a.columns == w.input_columns;
+                       a.columns == w.input_columns && a.in_scale == p.in_scale;
             });
             // Rows that are not whole 256-value steps (Gemma 4's 2112- and 704-wide inputs) read
             // past their end into the next row and the zeros the loader places after the last
@@ -781,13 +849,16 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
             if (found == activations.end()) {
                 void* data = workspace.alloc_bytes(
                     gguf::matrix_activation_bytes(gguf::matrix_padded_k(k), t)).data;
-                if (padded) {
+                if (p.in_scale != nullptr) {
+                    gguf::quantize_matrix_activation_rotated(type, xb, p.in_scale, k, t, data,
+                                                             stream);
+                } else if (padded) {
                     gguf::quantize_matrix_activation_padded(type, xb, k, t, w.input_columns, data,
                                                             stream);
                 } else {
                     gguf::quantize_matrix_activation(type, xb, k, t, w.input_columns, data, stream);
                 }
-                activations.push_back({layout, shared_scales, w.input_columns, data});
+                activations.push_back({layout, shared_scales, w.input_columns, p.in_scale, data});
                 found = activations.end() - 1;
             }
             // The kernel multiplies the sums it stores itself; a plane takes the multiplier with its
@@ -813,6 +884,9 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                 }
                 gguf::matrix_product(type, w.qdata, row_bytes(w), w.n, k, found->data, t, out,
                                      stride, fixup, stream, k % 256 != 0, scales);
+                if (p.out_scale != nullptr) {
+                    gguf::scale_out_rows(out, p.out_scale, w.n, t, stride, stream);
+                }
             } catch (const std::invalid_argument& e) { refuse_matrix(e, w, t); }
         } else if (t <= kDequantizedVectorColumns) {
             for (std::int32_t first = 0; first < t; first += gguf::kMaxVectorColumns) {
@@ -839,6 +913,9 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
             }
             gguf::dequantized_product(type, w.qdata, row_bytes(w), w.n, k, source, t, out, stride,
                                       scratch, kDequantizedScratchBytes, stream);
+            if (p.out_scale != nullptr) {
+                gguf::scale_out_rows(out, p.out_scale, w.n, t, stride, stream);
+            }
         }
         if (!direct) { gguf::store_plane(plane, w.n, w.n, t, output(p, 0), stream); }
     }

@@ -1229,11 +1229,30 @@ struct Executor::Impl {
         return std::max<std::size_t>(options.prefill_chunk, std::size_t(decode_rows()));
     }
 
+    // The workspace of a scaled Hadamard projection: the fused GGUF path where the matrix is a
+    // 512-point GGUF block matrix (TQ1_G, Q8_0, Q4_0, Q4_1), else the FP32 exact path.
+    [[nodiscard]] static std::size_t scaled_bytes(const ops::SingleProjectionWeight& w,
+                                                  int columns) {
+        return ops::detail::scaled_gguf_supported(w.weight, w.scaled_hadamard)
+                   ? ops::detail::scaled_gguf_project_bytes(w.weight, columns)
+                   : ops::detail::scaled_project_bytes(w.weight, columns);
+    }
+
+    // out FP32 [N,T] = W x through the scaled Hadamard basis: the fused GGUF rotation and scales
+    // when the matrix supports it, else the exact FP32 path.
+    void scaled(const ops::SingleProjectionWeight& w, const __nv_bfloat16* x, int t, float* out,
+                int stride, WorkspaceArena& work, cudaStream_t on) {
+        if (ops::detail::scaled_gguf_supported(w.weight, w.scaled_hadamard)) {
+            ops::detail::scaled_gguf_project(w.weight, w.scaled_hadamard, x, t, out, stride, work,
+                                             on);
+        } else {
+            ops::detail::scaled_project(w.weight, w.scaled_hadamard, x, t, out, stride, work, on);
+        }
+    }
+
     [[nodiscard]] std::size_t linear_bytes(const ops::SingleProjectionWeight& w,
                                            int columns) const {
-        if (w.scaled_hadamard.input) {
-            return ops::detail::scaled_project_bytes(w.weight, columns);
-        }
+        if (w.scaled_hadamard.input) { return scaled_bytes(w, columns); }
         // Without its BF16 rows an A16 product of these shapes takes no workspace.
         if (takes_exact_cublas(w, 1, columns) && !exact_rows(w, 1, columns)) { return 0; }
         return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
@@ -1272,9 +1291,7 @@ struct Executor::Impl {
     // Its workspace in a pass of `columns` rows on that route.
     [[nodiscard]] static std::size_t int8_core_bytes(const ops::SingleProjectionWeight& w,
                                                      int columns) {
-        if (w.scaled_hadamard.input) {
-            return ops::detail::scaled_project_bytes(w.weight, columns);
-        }
+        if (w.scaled_hadamard.input) { return scaled_bytes(w, columns); }
         return ops::linear_workspace_capacity_bytes(w.weight.qtype, w.weight.n, w.weight.k,
                                                     int8_core_policy(w), 1, std::max(columns, 1));
     }
@@ -1516,9 +1533,8 @@ struct Executor::Impl {
 
     void draft_head(const Tensor& x, Tensor& logits, WorkspaceArena& work, cudaStream_t on) {
         if (head.scaled_hadamard.input) {
-            ops::detail::scaled_project(head.weight, head.scaled_hadamard,
-                                        static_cast<const __nv_bfloat16*>(x.data), x.ne[1],
-                                        static_cast<float*>(logits.data), logits.ne[0], work, on);
+            scaled(head, static_cast<const __nv_bfloat16*>(x.data), x.ne[1],
+                   static_cast<float*>(logits.data), logits.ne[0], work, on);
         } else {
             ops::linear(x, head.weight, logits, head.policy, work, on);
         }
@@ -1528,8 +1544,7 @@ struct Executor::Impl {
     void project(const __nv_bfloat16* x, const ops::SingleProjectionWeight& w, float* out, int t,
                  bool gemv_order = false) {
         if (w.scaled_hadamard.input) {
-            return ops::detail::scaled_project(w.weight, w.scaled_hadamard, x, t, out, w.weight.n,
-                                               *workspace, stream);
+            return scaled(w, x, t, out, w.weight.n, *workspace, stream);
         }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.weight.k, t});
         Tensor o(out, DType::FP32, {w.weight.n, t});
@@ -1550,8 +1565,7 @@ struct Executor::Impl {
         if (w.parts.front().scaled_hadamard.input) {
             // Even Q, K, V and gate use different channel vectors. Each reads the original x.
             for (const auto& part : w.parts) {
-                ops::detail::scaled_project(part.weight, part.scaled_hadamard, x, t, out, w.rows,
-                                            *workspace, stream);
+                scaled(part, x, t, out, w.rows, *workspace, stream);
                 out += part.weight.n;
             }
             return;

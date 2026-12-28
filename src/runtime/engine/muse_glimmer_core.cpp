@@ -126,6 +126,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument(
             "Muse Glimmer: --lora requires a base artifact without embedded ablation");
     }
+    if (!options.lora_adapters.empty() && mg::has_puli_text(reader)) {
+        throw std::invalid_argument(
+            "Muse Glimmer: --lora is not supported with Loyal Puli TQ1_G text");
+    }
     if (dflash2 && !mg::has_dflash2(reader)) {
         throw std::invalid_argument("--spec dflash2: the artifact carries no DFlash2 drafter");
     }
@@ -297,20 +301,23 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.checkpoints =
         options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     // Prompt chunks of 2048 tokens unless --prefill-chunk asks for fewer (at most 4096): a device
-    // without room for the chunk's workspace takes the widest of 1024 and 512 that fits. The int8
-    // matrices of fast_prefill go only where no chunk leaves them room, before the Engine gives up
-    // an automatic drafter or a resident vision tower.
+    // without room for the chunk's workspace takes the widest of 1024, 512 and 256 that fits. 256
+    // (the smallest whole 128-token step) is for a 128K context beside a drafter in 12 GB: the
+    // full-attention mask (prefill_chunk x slots x 2 bytes), the drafter's features and the
+    // workspace all shrink with the chunk. The int8 matrices of fast_prefill go only where no
+    // chunk leaves them room, before the Engine gives up an automatic drafter or a resident vision
+    // tower.
     const std::uint32_t widest =
-        options.prefill_chunk != 0 ? std::clamp<std::uint32_t>(options.prefill_chunk, 512, 4096)
+        options.prefill_chunk != 0 ? std::clamp<std::uint32_t>(options.prefill_chunk, 256, 4096)
                                    : 2048U;
     bool int8_room = true;
-    for (std::uint32_t chunk = widest;; chunk = std::max(512U, chunk / 2)) {
+    for (std::uint32_t chunk = widest;; chunk = std::max(256U, chunk / 2)) {
         executor.prefill_chunk = chunk;
         try {
             instance->executor = std::make_unique<mg::Executor>(*model, device, executor);
             break;
         } catch (const mg::InsufficientMemory&) {
-            if (chunk > 512) { continue; }
+            if (chunk > 256) { continue; }
             if (!executor.fast_prefill) { throw; }
             executor.fast_prefill = false;
             int8_room             = false;

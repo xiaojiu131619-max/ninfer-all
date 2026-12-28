@@ -1377,6 +1377,9 @@ The [TQ1_G file](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-TQ1_G-NInfer-
 keeps the ternary blocks and FP32 channel scales of the 7,603,581,504-byte source and adds
 Meta's DFlash2 drafter. For [conversion from GGUF](#gguf-blocks), use
 `Loyal-Puli-1.5-30B-TQ1_G.gguf`, `--components text,dflash2` and `--name Loyal-Puli-1.5-30B-TQ1_G`.
+The recipe also accepts `--components text,vision,dflash2` beside Meta's NVFP4 release directory:
+the added vision tower overlays from host memory (`vision-residency overlay`), and the artifact
+carries all three components (`configs/muse-glimmer-puli.ini` is the 128K, 12 GB recipe).
 
 The [Q4_K_M file](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all)
 (17.53 GiB) keeps the text matrix blocks of
@@ -1580,6 +1583,18 @@ output factors. A gathered embedding row takes the transform first and the input
 last. DFlash2 uses that same table and output head. Through 32 columns the GPU reads the
 blocks directly. For wider prompts it decodes up to 32 MiB of matrix rows at a time for
 FP32 cuBLAS products. The transformed activations stay in FP32 on both paths.
+
+A 512-point scaled projection whose matrix is a resident GGUF block matrix (`TQ1_G`, `Q8_0`,
+`Q4_0` or `Q4_1`, whole 128-row tiles) instead takes the GGUF product path: the 512-point
+rotation and the channel factors are fused into the GGUF activation quantizers
+(`quantize_vector_activation_rotated`, `quantize_matrix_activation_rotated`) and the output
+store (`row_scale`, `scale_out_rows`), with ggml's q8_1 activation arithmetic. Up to the type's
+vector width (8 columns) the vector kernel runs; wider products run the integer tensor-core
+matrix kernel. TQ1_G blocks decode through one shared branchless decoder (`tq1_g.cuh`: aligned
+32-bit loads with selects and funnel shifts for 2-byte-shifted blocks, 16-bit-lane base-3 digit
+decode with `__byte_perm`), shared by the vector decoder, the MMQ tile loader and the scalar
+dequantizer. The exact FP32 path above remains for other block widths and formats and is the
+reference of the scaled-Hadamard tests.
 
 The [TQ1_G format](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#36-gguf-block-formats)
 has a different gain for each group of 16 trits. PTQ1_0 and PQ2_0 have only one scale per 128.
